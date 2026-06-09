@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><style data-hyperframes-text-rendering="true">html,body,*{text-rendering:geometricPrecision}</style>
+  <meta charset="UTF-8">
+  <title>Remote Media Localize</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #000; }
+    #root {
+      position: relative;
+      width: 1280px;
+      height: 720px;
+      background: #000;
+      overflow: hidden;
+    }
+    #bg-video {
+      position: absolute;
+      top: 0; left: 0;
+      width: 1280px;
+      height: 720px;
+      object-fit: cover;
+    }
+    .label {
+      position: absolute;
+      bottom: 40px;
+      left: 0; right: 0;
+      text-align: center;
+      font-family: monospace;
+      font-size: 28px;
+      color: #fff;
+      text-shadow: 0 2px 8px #000;
+    }
+  </style>
+</head>
+<body>
+  <!--
+    Regression fixture for PR #1146 (remote media localization) and
+    PR #1140 (crossorigin strip).
+
+    Before the fix: remote S3 src on video + audio elements caused black
+    frames (Chrome buffering timeout) and silent output (CORS rejection).
+
+    After the fix: localizeRemoteMediaSources() downloads the files and
+    rewrites src to _remote_media/ before render. crossorigin attrs stripped.
+    PSNR and audio correlation verify the fix actually works end-to-end.
+  -->
+  <div id="root" data-composition-id="main" data-width="1280" data-height="720" data-start="0" data-duration="4">
+    <!-- Remote video: must be localized to _remote_media/ and crossorigin stripped -->
+    <video id="bg-video" src="_remote_media/download_26528e90ebdf.mp4" data-start="0" data-duration="4" muted playsinline data-end="4" data-has-audio="false"></video>
+
+    <!-- Remote audio: src must be localized + crossorigin stripped -->
+    <audio id="bg-audio" src="_remote_media/download_1cb75829e1a1.wav" data-start="0" data-duration="4" data-volume="0.7" data-end="4"></audio>
+
+    <div class="label">remote-media-localize regression</div>
+  </div>
+</body>
+</html>
