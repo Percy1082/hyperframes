@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseHTML } from "linkedom";
-import { inlineSubCompositions } from "./inlineSubCompositions";
+import { inlineSubCompositions, prepareFlattenedInnerRoot } from "./inlineSubCompositions";
 
 // Fixtures reference GSAP CDN but are never loaded in a real browser — resolveHtml is mocked.
 
@@ -101,24 +101,10 @@ describe("inlineSubCompositions – #ID selector scoping divergence", () => {
     const document = makeHostDocument("intro");
     const host = document.querySelector('[data-composition-src="intro.html"]')!;
 
-    // Simulate the bundler's flattenInnerRoot: clone the element, add
-    // data-hf-authored-id, strip timing attrs (simplified here).
-    function flattenInnerRoot(innerRoot: Element): Element {
-      const clone = innerRoot.cloneNode(true) as Element;
-      const authoredId = clone.getAttribute("id");
-      if (authoredId) {
-        clone.setAttribute("data-hf-authored-id", authoredId);
-        clone.removeAttribute("id");
-      }
-      clone.removeAttribute("data-start");
-      clone.removeAttribute("data-duration");
-      return clone;
-    }
-
     const result = inlineSubCompositions(document, [host], {
       resolveHtml: () => SUB_COMP_HTML,
       parseHtml: (html) => parseHTML(html).document,
-      flattenInnerRoot,
+      flattenInnerRoot: prepareFlattenedInnerRoot,
     });
 
     // With flattenInnerRoot, the inner root is preserved as a child of the
@@ -216,6 +202,73 @@ describe("inlineSubCompositions – #ID selector scoping divergence", () => {
     expect(host.hasAttribute("data-timeline-locked")).toBe(true);
   });
 
+  it("flattenInnerRoot preserves inner root classes (e.g. .scene_N-root) so scoped CSS resolves", () => {
+    const subCompWithClass = `<template id="scene_1-template">
+  <div id="root" class="scene_1-root" data-composition-id="scene_1" data-width="1920" data-height="1080">
+    <div class="s1-board">Content</div>
+    <style>
+      .scene_1-root { position:relative; }
+      .scene_1-root .s1-board { color:red; }
+    </style>
+  </div>
+</template>`;
+
+    const { document } = parseHTML(`<!DOCTYPE html>
+<html><body>
+  <div data-composition-id="main">
+    <div data-composition-id="scene_1" data-composition-src="scene_1.html"
+         data-start="0" data-duration="4" data-track-index="0"></div>
+  </div>
+</body></html>`);
+    const host = document.querySelector('[data-composition-src="scene_1.html"]')!;
+
+    const result = inlineSubCompositions(document, [host], {
+      resolveHtml: () => subCompWithClass,
+      parseHtml: (html) => parseHTML(html).document,
+      flattenInnerRoot: prepareFlattenedInnerRoot,
+    });
+
+    const innerRoot = host.querySelector(".scene_1-root");
+    expect(innerRoot).not.toBeNull();
+    expect(innerRoot!.querySelector(".s1-board")).not.toBeNull();
+
+    // Scoped CSS should use descendant selectors (not compound) since the
+    // inner root is a child of the host, not merged onto it.
+    const scopedCss = result.styles.join("\n");
+    expect(scopedCss).toContain("[data-composition-id=");
+    expect(scopedCss).toContain(".scene_1-root");
+  });
+
+  it("without flattenInnerRoot, inner root class is lost (pre-fix producer behavior)", () => {
+    const subCompWithClass = `<template id="scene_1-template">
+  <div id="root" class="scene_1-root" data-composition-id="scene_1" data-width="1920" data-height="1080">
+    <div class="s1-board">Content</div>
+    <style>
+      .scene_1-root { position:relative; }
+      .scene_1-root .s1-board { color:red; }
+    </style>
+  </div>
+</template>`;
+
+    const { document } = parseHTML(`<!DOCTYPE html>
+<html><body>
+  <div data-composition-id="main">
+    <div data-composition-id="scene_1" data-composition-src="scene_1.html"
+         data-start="0" data-duration="4" data-track-index="0"></div>
+  </div>
+</body></html>`);
+    const host = document.querySelector('[data-composition-src="scene_1.html"]')!;
+
+    inlineSubCompositions(document, [host], {
+      resolveHtml: () => subCompWithClass,
+      parseHtml: (html) => parseHTML(html).document,
+    });
+
+    // Without flattenInnerRoot, innerHTML strips the wrapper — class is lost
+    const innerRoot = host.querySelector(".scene_1-root");
+    expect(innerRoot).toBeNull();
+  });
+
   it("producer path propagates data-hf-authored-id to host when inner root has id", () => {
     const document = makeHostDocument("intro");
     const host = document.querySelector('[data-composition-src="intro.html"]')!;
@@ -266,5 +319,137 @@ describe("inlineSubCompositions – #ID selector scoping divergence", () => {
     expect(scopedCss).toMatch(
       /\[data-composition-id="intro"\]\[data-hf-authored-id="intro"\]\s+\.title/,
     );
+  });
+
+  it("compoundAuthoredRoot + id != compId: without flattenInnerRoot, compound selector targets host which has mismatched data-hf-authored-id", () => {
+    // id="root" but compId="scene_1" — the dangerous combination Vai identified
+    const subComp = `<template id="scene_1-template">
+  <div id="root" data-composition-id="scene_1" data-width="1920" data-height="1080">
+    <div class="content">Hello</div>
+    <style>
+      #root { background: #111; }
+      #root .content { color: #fff; }
+    </style>
+  </div>
+</template>`;
+
+    const { document } = parseHTML(`<!DOCTYPE html>
+<html><body>
+  <div data-composition-id="main">
+    <div data-composition-id="scene_1" data-composition-src="scene_1.html"
+         data-start="0" data-duration="4" data-track-index="0"></div>
+  </div>
+</body></html>`);
+    const host = document.querySelector('[data-composition-src="scene_1.html"]')!;
+
+    const result = inlineSubCompositions(document, [host], {
+      resolveHtml: () => subComp,
+      parseHtml: (html) => parseHTML(html).document,
+      compoundAuthoredRoot: true,
+    });
+
+    // Without flattenInnerRoot (old producer path), innerHTML strips the inner
+    // root. The host gets data-hf-authored-id="root" from the post-inlining
+    // propagation. CSS scoping with compoundAuthoredRoot emits a compound
+    // selector [data-composition-id="scene_1"][data-hf-authored-id="root"].
+    // This works because both attributes land on the host element.
+    expect(host.getAttribute("data-hf-authored-id")).toBe("root");
+    expect(host.getAttribute("data-composition-id")).toBe("scene_1");
+
+    const scopedCss = result.styles.join("\n");
+    expect(scopedCss).toContain('[data-composition-id="scene_1"][data-hf-authored-id="root"]');
+  });
+
+  it("flattenInnerRoot + id != compId: CSS uses descendant selectors that resolve correctly", () => {
+    // Same id="root" + compId="scene_1" combination, but with flattenInnerRoot.
+    // This is the fix path — inner root is preserved as a child.
+    const subComp = `<template id="scene_1-template">
+  <div id="root" data-composition-id="scene_1" data-width="1920" data-height="1080">
+    <div class="content">Hello</div>
+    <style>
+      #root { background: #111; }
+      #root .content { color: #fff; }
+    </style>
+  </div>
+</template>`;
+
+    const { document } = parseHTML(`<!DOCTYPE html>
+<html><body>
+  <div data-composition-id="main">
+    <div data-composition-id="scene_1" data-composition-src="scene_1.html"
+         data-start="0" data-duration="4" data-track-index="0"></div>
+  </div>
+</body></html>`);
+    const host = document.querySelector('[data-composition-src="scene_1.html"]')!;
+
+    const result = inlineSubCompositions(document, [host], {
+      resolveHtml: () => subComp,
+      parseHtml: (html) => parseHTML(html).document,
+      flattenInnerRoot: prepareFlattenedInnerRoot,
+    });
+
+    // With flattenInnerRoot, data-hf-authored-id="root" is on the inner child
+    const innerChild = host.querySelector('[data-hf-authored-id="root"]');
+    expect(innerChild).not.toBeNull();
+    // The host does NOT have data-hf-authored-id (it's on the child)
+    expect(host.getAttribute("data-hf-authored-id")).toBeNull();
+
+    // CSS uses descendant selectors: [data-composition-id="scene_1"] [data-hf-authored-id="root"]
+    // NOT compound: [data-composition-id="scene_1"][data-hf-authored-id="root"]
+    const scopedCss = result.styles.join("\n");
+    expect(scopedCss).toContain('[data-hf-authored-id="root"]');
+    // Descendant combinator (space) between scope and authored-id
+    expect(scopedCss).toMatch(/\[data-composition-id="scene_1"\]\s+\[data-hf-authored-id="root"\]/);
+  });
+
+  it("flattenInnerRoot + compoundAuthoredRoot + id != compId: compound selector would NOT resolve", () => {
+    // Documents the bug: compoundAuthoredRoot + flattenInnerRoot + id != compId
+    // produces a compound selector that matches nothing at runtime.
+    const subComp = `<template id="scene_1-template">
+  <div id="root" data-composition-id="scene_1" data-width="1920" data-height="1080">
+    <div class="content">Hello</div>
+    <style>
+      #root { background: #111; }
+    </style>
+  </div>
+</template>`;
+
+    const { document } = parseHTML(`<!DOCTYPE html>
+<html><body>
+  <div data-composition-id="main">
+    <div data-composition-id="scene_1" data-composition-src="scene_1.html"
+         data-start="0" data-duration="4" data-track-index="0"></div>
+  </div>
+</body></html>`);
+    const host = document.querySelector('[data-composition-src="scene_1.html"]')!;
+
+    const result = inlineSubCompositions(document, [host], {
+      resolveHtml: () => subComp,
+      parseHtml: (html) => parseHTML(html).document,
+      flattenInnerRoot: prepareFlattenedInnerRoot,
+      compoundAuthoredRoot: true,
+    });
+
+    // compoundAuthoredRoot emits [data-composition-id][data-hf-authored-id]
+    // as a compound (no space) targeting one element. But with flattenInnerRoot:
+    //   - host has data-composition-id="scene_1" (no data-hf-authored-id)
+    //   - child has data-hf-authored-id="root" (no data-composition-id)
+    // So the compound selector matches NEITHER element. This is why the
+    // producer must NOT use compoundAuthoredRoot with flattenInnerRoot.
+    const scopedCss = result.styles.join("\n");
+
+    // The compound selector is emitted...
+    expect(scopedCss).toMatch(/\[data-composition-id="scene_1"\]\[data-hf-authored-id="root"\]/);
+
+    // ...but it matches nothing: host lacks data-hf-authored-id="root",
+    // child lacks data-composition-id="scene_1"
+    const hostMatchesCompound =
+      host.getAttribute("data-composition-id") === "scene_1" &&
+      host.getAttribute("data-hf-authored-id") === "root";
+    expect(hostMatchesCompound).toBe(false);
+
+    const innerChild = host.querySelector('[data-hf-authored-id="root"]');
+    const childMatchesCompound = innerChild?.getAttribute("data-composition-id") === "scene_1";
+    expect(childMatchesCompound).toBe(false);
   });
 });

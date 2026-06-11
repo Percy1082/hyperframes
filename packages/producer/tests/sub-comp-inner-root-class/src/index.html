@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    html, body { margin: 0; padding: 0; background: #000; }
+  </style>
+</head>
+<body>
+  <div
+    data-composition-id="main"
+    data-width="1920"
+    data-height="1080"
+    data-duration="2"
+    style="position:relative; width:1920px; height:1080px; overflow:hidden;"
+  >
+    <div
+      data-composition-id="scene_1"
+      data-composition-src="scene_1.html"
+      data-start="0"
+      data-duration="2"
+      data-track-index="0"
+      style="position:absolute; inset:0;"
+    ></div>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.7/dist/gsap.min.js"></script>
+  <script>
+    window.__timelines = window.__timelines || {};
+    window.__timelines["main"] = gsap.timeline({ paused: true });
+  </script>
+</body>
+</html>
