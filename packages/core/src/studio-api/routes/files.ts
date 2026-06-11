@@ -1061,15 +1061,17 @@ export function registerFileRoutes(api: Hono, adapter: StudioApiAdapter): void {
     if (result instanceof Response) return result;
 
     const newScript = typeof result === "string" ? result : result.script;
-    const newHtml = block.replaceScript(newScript);
-    if (newHtml !== html) {
+    const changed = newScript !== block.scriptText;
+    const newHtml = changed ? block.replaceScript(newScript) : html;
+    if (changed) {
       writeFileSync(res.absPath, newHtml, "utf-8");
     }
 
     const { parseGsapScript } = await loadGsapParser();
     const freshParsed = parseGsapScript(newScript);
     const responsePayload: Record<string, unknown> = {
-      ok: true,
+      ok: changed,
+      changed,
       parsed: freshParsed,
       before: html,
       after: newHtml,
