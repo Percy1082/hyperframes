@@ -114,7 +114,6 @@ async function extendTweenAndAddKeyframe(
   const newStart = Math.min(targetTime, tweenStart);
   const newEnd = Math.max(targetTime, tweenEnd);
   const newDuration = Math.max(0.01, newEnd - newStart);
-
   const existingKfs = anim.keyframes?.keyframes ?? [];
   const remappedKfs: Array<{ percentage: number; properties: Record<string, number | string> }> =
     [];
@@ -126,12 +125,33 @@ async function extendTweenAndAddKeyframe(
 
   const targetPct = Math.round(((targetTime - newStart) / newDuration) * 1000) / 10;
   remappedKfs.push({ percentage: targetPct, properties });
+
+  // Backfill: when the new keyframe introduces properties (x, y) that existing
+  // keyframes lack, GSAP would interpolate through them causing visual shifts.
+  // Fill missing properties with their identity/zero values so each keyframe
+  // holds its visual position.
+  const newPropKeys = Object.keys(properties);
+  for (const kf of remappedKfs) {
+    if (kf.properties === properties) continue;
+    for (const key of newPropKeys) {
+      if (key in kf.properties) continue;
+      const isIdentityOne =
+        key === "opacity" ||
+        key === "autoAlpha" ||
+        key === "scale" ||
+        key === "scaleX" ||
+        key === "scaleY";
+      kf.properties[key] = isIdentityOne ? 1 : 0;
+    }
+  }
+
   remappedKfs.sort((a, b) => a.percentage - b.percentage);
 
+  const coalesceKey = `gsap:extend:${anim.id}`;
   await callbacks.commitMutation(
     selection,
     { type: "delete", animationId: anim.id },
-    { label: "Extend tween range", skipReload: true },
+    { label: "Extend tween range", skipReload: true, coalesceKey },
   );
 
   const selector = anim.targetSelector;
@@ -144,7 +164,7 @@ async function extendTweenAndAddKeyframe(
       duration: Math.round(newDuration * 1000) / 1000,
       keyframes: remappedKfs,
     },
-    { label: `Move layer (extended keyframe)`, softReload: true, beforeReload },
+    { label: `Move layer (extended keyframe)`, softReload: true, beforeReload, coalesceKey },
   );
 }
 
@@ -157,6 +177,10 @@ async function commitKeyframedPosition(
   beforeReload?: () => void,
 ): Promise<void> {
   const pct = computeCurrentPercentage(selection, anim);
+  const backfillDefaults: Record<string, number> = {};
+  for (const k of Object.keys(properties)) {
+    backfillDefaults[k] = 0;
+  }
 
   await callbacks.commitMutation(
     selection,
@@ -165,6 +189,7 @@ async function commitKeyframedPosition(
       animationId: anim.id,
       percentage: pct,
       properties,
+      backfillDefaults,
     },
     { label: `Move layer (keyframe ${pct}%)`, softReload: true, beforeReload },
   );
@@ -182,10 +207,11 @@ async function commitFlatViaKeyframes(
   callbacks: GsapDragCommitCallbacks,
   beforeReload?: () => void,
 ): Promise<void> {
+  const coalesceKey = `gsap:convert-drag:${anim.id}`;
   await callbacks.commitMutation(
     selection,
     { type: "convert-to-keyframes", animationId: anim.id },
-    { label: "Convert to keyframes for drag", skipReload: true },
+    { label: "Convert to keyframes for drag", skipReload: true, coalesceKey },
   );
 
   const pct = computeCurrentPercentage(selection, anim);
@@ -198,7 +224,7 @@ async function commitFlatViaKeyframes(
       percentage: pct,
       properties,
     },
-    { label: `Move layer (keyframe ${pct}%)`, softReload: true, beforeReload },
+    { label: `Move layer (keyframe ${pct}%)`, softReload: true, beforeReload, coalesceKey },
   );
 }
 
@@ -243,19 +269,20 @@ export async function commitGsapPositionFromDrag(
     el.removeAttribute("data-hf-drag-initial-offset-y");
   };
 
+  const ct = usePlayerStore.getState().currentTime;
   if (anim.keyframes) {
     const newId = await materializeIfDynamic(anim, iframe, callbacks.commitMutation, selection);
     const effectiveAnim = newId ? { ...anim, id: newId } : anim;
-    const runtimeProps = readAllAnimatedProperties(iframe, selector, anim);
+    const dragProps: Record<string, number> = { x: newX, y: newY };
 
-    const ct = usePlayerStore.getState().currentTime;
     const ts = resolveTweenStart(effectiveAnim);
     const td = resolveTweenDuration(effectiveAnim);
-    if (ts !== null && td > 0 && (ct < ts - 0.01 || ct > ts + td + 0.01)) {
+    const outsideRange = ts !== null && td > 0 && (ct < ts - 0.01 || ct > ts + td + 0.01);
+    if (outsideRange) {
       await extendTweenAndAddKeyframe(
         selection,
         effectiveAnim,
-        { ...runtimeProps, x: newX, y: newY },
+        dragProps,
         ct,
         ts,
         td,
@@ -263,24 +290,111 @@ export async function commitGsapPositionFromDrag(
         restoreOffset,
       );
     } else {
-      await commitKeyframedPosition(
-        selection,
-        effectiveAnim,
-        { ...runtimeProps, x: newX, y: newY },
-        callbacks,
-        restoreOffset,
-      );
+      await commitKeyframedPosition(selection, effectiveAnim, dragProps, callbacks, restoreOffset);
     }
   } else if (anim.method === "from" || anim.method === "fromTo") {
-    await callbacks.commitMutation(
-      selection,
-      {
-        type: "convert-to-keyframes",
-        animationId: anim.id,
-        resolvedFromValues: { x: newX, y: newY },
-      },
-      { label: "Move layer (keyframe rest)", softReload: true, beforeReload: restoreOffset },
-    );
+    const runtimeProps = readAllAnimatedProperties(iframe, selector, anim);
+    const ct = usePlayerStore.getState().currentTime;
+    const ts = resolveTweenStart(anim);
+    const td = resolveTweenDuration(anim);
+    const outsideRange = ts !== null && td > 0 && (ct < ts - 0.01 || ct > ts + td + 0.01);
+
+    if (outsideRange && ts !== null) {
+      const fromProps =
+        anim.method === "fromTo" ? { ...(anim.fromProperties ?? {}) } : { ...anim.properties };
+      const restProps: Record<string, number | string> = {};
+      for (const [key, val] of Object.entries(fromProps)) {
+        if (typeof val === "number") {
+          restProps[key] =
+            key === "opacity" ||
+            key === "autoAlpha" ||
+            key === "scale" ||
+            key === "scaleX" ||
+            key === "scaleY"
+              ? 1
+              : 0;
+        } else {
+          restProps[key] = val;
+        }
+      }
+      const dragProps: Record<string, number | string> = { ...restProps, x: newX, y: newY };
+
+      const newStart = Math.min(ct, ts);
+      const newEnd = Math.max(ct, ts + td);
+      const newDuration = Math.max(0.01, newEnd - newStart);
+      const dragBefore = ct < ts;
+
+      const origStartPct = Math.round(((ts - newStart) / newDuration) * 1000) / 10;
+      const origEndPct = Math.round(((ts + td - newStart) / newDuration) * 1000) / 10;
+
+      const keyframes: Array<{ percentage: number; properties: Record<string, number | string> }> =
+        [];
+      if (dragBefore) {
+        keyframes.push({ percentage: 0, properties: dragProps });
+        if (origStartPct > 0.5 && origStartPct < 99.5) {
+          keyframes.push({ percentage: origStartPct, properties: fromProps });
+        }
+        keyframes.push({ percentage: 100, properties: restProps });
+      } else {
+        keyframes.push({ percentage: 0, properties: fromProps });
+        if (origEndPct > 0.5 && origEndPct < 99.5) {
+          keyframes.push({ percentage: origEndPct, properties: restProps });
+        }
+        keyframes.push({ percentage: 100, properties: dragProps });
+      }
+      keyframes.sort((a, b) => a.percentage - b.percentage);
+
+      const coalesceKey = `gsap:from-extend:${anim.id}`;
+      await callbacks.commitMutation(
+        selection,
+        { type: "delete", animationId: anim.id },
+        { label: "Extend from() tween", skipReload: true, coalesceKey },
+      );
+      await callbacks.commitMutation(
+        selection,
+        {
+          type: "add-with-keyframes",
+          targetSelector: anim.targetSelector,
+          position: Math.round(newStart * 1000) / 1000,
+          duration: Math.round(newDuration * 1000) / 1000,
+          keyframes,
+        },
+        {
+          label: "Move layer (from extended)",
+          softReload: true,
+          beforeReload: restoreOffset,
+          coalesceKey,
+        },
+      );
+    } else {
+      // Inside tween range: convert then add keyframe at current time
+      const coalesceKey = `gsap:convert-drag:${anim.id}`;
+      await callbacks.commitMutation(
+        selection,
+        {
+          type: "convert-to-keyframes",
+          animationId: anim.id,
+          resolvedFromValues: { ...runtimeProps, x: newX, y: newY },
+        },
+        { label: "Convert from() for drag", skipReload: true, coalesceKey },
+      );
+      const pct = computeCurrentPercentage(selection, anim);
+      await callbacks.commitMutation(
+        selection,
+        {
+          type: "add-keyframe",
+          animationId: anim.id,
+          percentage: pct,
+          properties: { ...runtimeProps, x: newX, y: newY },
+        },
+        {
+          label: `Move layer (keyframe ${pct}%)`,
+          softReload: true,
+          beforeReload: restoreOffset,
+          coalesceKey,
+        },
+      );
+    }
   } else {
     const runtimeProps = readAllAnimatedProperties(iframe, selector, anim);
     await commitFlatViaKeyframes(
